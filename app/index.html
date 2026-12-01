@@ -86,6 +86,13 @@
       #app.list-collapsed #listpane { display: none; }
       #app.list-collapsed #resize-2 { display: none; }
       #app.sidebar-collapsed.list-collapsed { grid-template-columns: 0 0 0 0 minmax(0, 1fr); }
+      /* Focus mode: both panels and their edge tabs go away and the editor
+         takes the whole window; the writing column widens with it. */
+      #app.focus-mode { grid-template-columns: 0 0 0 0 minmax(0, 1fr); }
+      #app.focus-mode #sidebar, #app.focus-mode #resize-1, #app.focus-mode #listpane, #app.focus-mode #resize-2, #app.focus-mode .edge-tab { display: none; }
+      #app.focus-mode #ed-body, #app.focus-mode #timer-bar { max-width: 1180px; }
+      .tm-view { display: inline-flex; gap: 6px; align-items: center; }
+      .tm-view #zoom-label { min-width: 54px; }
       /* Explicit placement for every pane. Without it, hiding a panel with
          display:none lets the remaining panes slide into the wrong columns
          (including the zero-width ones) and the whole layout collapses. */
@@ -561,6 +568,12 @@
             <span class="spacer"></span>
             <span class="tm-today" id="tm-today"></span>
             <button class="btn small" id="tm-stats">Stats</button>
+            <span class="tm-view">
+              <button class="btn small" id="zoom-out" title="Zoom out (or Ctrl+scroll)">-</button>
+              <button class="btn small" id="zoom-label" title="Reset zoom to 100%">100%</button>
+              <button class="btn small" id="zoom-in" title="Zoom in (or Ctrl+scroll)">+</button>
+              <button class="btn small" id="focus-toggle" title="Hide both side panels and write full width">Focus</button>
+            </span>
           </div>
           <div class="ed-scroll" id="ed-scroll">
             <div id="ed-body" contenteditable="true" spellcheck="true" role="textbox" aria-label="Script body"></div>
@@ -739,7 +752,7 @@
           if (el) el.setAttribute("spellcheck", scOn ? "true" : "false");
         });
       }
-      var layoutState = { sidebarW: 248, listW: 348, sidebarCollapsed: false, listCollapsed: false };
+      var layoutState = { sidebarW: 248, listW: 348, sidebarCollapsed: false, listCollapsed: false, zoom: 1, focusMode: false };
       var dragFolderId = null;
       var dragScriptId = null;
       function loadLayout() {
@@ -766,9 +779,33 @@
         document.documentElement.style.setProperty("--list-w", clampPanelWidth("listW", layoutState.listW) + "px");
         app.classList.toggle("sidebar-collapsed", !!layoutState.sidebarCollapsed);
         app.classList.toggle("list-collapsed", !!layoutState.listCollapsed);
+        app.classList.toggle("focus-mode", !!layoutState.focusMode);
+        // Zoom and layout live in localStorage, which is per computer:
+        // a zoom level set on the PC never travels to the Mac.
+        app.style.zoom = layoutState.zoom || 1;
+        var zl = document.getElementById("zoom-label"); if (zl) zl.textContent = Math.round((layoutState.zoom || 1) * 100) + "%";
+        var ft = document.getElementById("focus-toggle"); if (ft) ft.textContent = layoutState.focusMode ? "Show panels" : "Focus";
       }
       function toggleSidebar() { layoutState.sidebarCollapsed = !layoutState.sidebarCollapsed; saveLayout(); applyLayout(); }
       function toggleList() { layoutState.listCollapsed = !layoutState.listCollapsed; saveLayout(); applyLayout(); }
+      function setZoom(z) {
+        z = Math.round(Math.max(0.5, Math.min(2.5, z)) * 20) / 20;
+        layoutState.zoom = z; saveLayout(); applyLayout();
+      }
+      function toggleFocusMode() { layoutState.focusMode = !layoutState.focusMode; saveLayout(); applyLayout(); }
+      (function wireViewControls() {
+        var zi = document.getElementById("zoom-in"), zo = document.getElementById("zoom-out"),
+            zl = document.getElementById("zoom-label"), ft = document.getElementById("focus-toggle");
+        if (zi) zi.addEventListener("click", function(){ setZoom((layoutState.zoom || 1) * 1.1); });
+        if (zo) zo.addEventListener("click", function(){ setZoom((layoutState.zoom || 1) / 1.1); });
+        if (zl) zl.addEventListener("click", function(){ setZoom(1); });
+        if (ft) ft.addEventListener("click", function(){ toggleFocusMode(); });
+        window.addEventListener("wheel", function(e){
+          if (!e.ctrlKey) return;
+          e.preventDefault();
+          setZoom((layoutState.zoom || 1) * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+        }, { passive: false });
+      })();
       /* IndexedDB handle persistence for plain browsers */
       function idbOpen() { return new Promise(function(res, rej){ var r = indexedDB.open("script-library-db", 1); r.onupgradeneeded = function(){ r.result.createObjectStore("kv"); }; r.onsuccess = function(){ res(r.result); }; r.onerror = function(){ rej(r.error); }; }); }
       async function idbSet(k, v) { try { var db = await idbOpen(); return new Promise(function(res){ var tx = db.transaction("kv","readwrite"); tx.objectStore("kv").put(v,k); tx.oncomplete = res; tx.onerror = res; }); } catch(e) {} }
