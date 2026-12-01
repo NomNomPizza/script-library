@@ -379,17 +379,44 @@ function writeSettings(patch) {
    marker, so a stray lookalike folder can never be adopted by mistake. */
 const LIBRARY_MARKER = '.scripture-library-id';
 
+/* Read a library's marker id: the canonical marker file, or failing that
+   one of the suffixed copies a sync service made of it (".scripture-
+   library-id (1)"). Adopting an existing id, instead of minting a new one
+   whenever the canonical file cannot be read (a not-yet-downloaded cloud
+   placeholder reads as missing), is what stops the marker from
+   duplicating itself across machines. */
+function readLibraryMarker(dir) {
+  try {
+    const id = fs.readFileSync(path.join(dir, LIBRARY_MARKER), 'utf8').trim();
+    if (id) return { id, canonical: true };
+  } catch { /* fall through to the suffixed copies */ }
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name === LIBRARY_MARKER || !name.startsWith(LIBRARY_MARKER)) continue;
+      try {
+        const id = fs.readFileSync(path.join(dir, name), 'utf8').trim();
+        if (id) return { id, canonical: false };
+      } catch { /* keep looking */ }
+    }
+  } catch { /* folder unreadable */ }
+  return null;
+}
+
 function recordLibraryFingerprint(libPath) {
   try {
     const patch = {};
     const root = path.parse(libPath).root;
     if (root) patch.lastLibraryRel = path.relative(root, libPath);
     const markerFile = path.join(libPath, LIBRARY_MARKER);
-    let id = null;
-    try { id = fs.readFileSync(markerFile, 'utf8').trim() || null; } catch { /* not written yet */ }
+    const found = readLibraryMarker(libPath);
+    let id = found ? found.id : null;
     if (!id) {
       id = crypto.randomUUID();
       try { fs.writeFileSync(markerFile, id + '\n'); } catch { /* read-only folder: the relative path alone still helps */ }
+    } else if (!found.canonical) {
+      // Heal: give the adopted id its canonical file, so future reads and
+      // the other computer converge on the one marker.
+      try { fs.writeFileSync(markerFile, id + '\n'); } catch { /* best-effort */ }
     }
     patch.lastLibraryId = id;
     writeSettings(patch);
@@ -402,11 +429,42 @@ function looksLikeLibrary(dir, markerId) {
     if (!fs.existsSync(path.join(dir, 'library.json'))) return false;
     if (!fs.statSync(path.join(dir, 'scripts')).isDirectory()) return false;
     if (markerId) {
-      const found = fs.readFileSync(path.join(dir, LIBRARY_MARKER), 'utf8').trim();
-      if (found !== markerId) return false;
+      const found = readLibraryMarker(dir);
+      if (!found || found.id !== markerId) return false;
     }
     return true;
   } catch { return false; }
+}
+
+/* The library root is the folder that holds library.json. Its scripts
+   subfolder differs from the library folder's own name only by case on
+   most systems, so it is easy to pick one level too deep (or, picking a
+   parent folder, one level too shallow), and the app then built a second
+   library inside the first. Every path that enters the app resolves to
+   the root it belongs to, so a folder inside a library can never become
+   a library of its own, and a parent folder lands on the library inside
+   it. A folder with no library in or around it passes through unchanged:
+   that is a genuinely new library being created on purpose. */
+function resolveLibraryRoot(candidate) {
+  if (!candidate) return candidate;
+  try {
+    if (fs.existsSync(path.join(candidate, 'library.json'))) return candidate;
+    // Too deep: an ancestor is the root. Covers the scripts subfolder,
+    // .locks, and any deeper nesting of the two.
+    let cur = candidate;
+    for (let i = 0; i < 5; i++) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      if (fs.existsSync(path.join(parent, 'library.json'))) return parent;
+      cur = parent;
+    }
+    // Too shallow: exactly one child folder is a library.
+    const children = fs.readdirSync(candidate, { withFileTypes: true })
+      .filter(e => e.isDirectory() && !e.name.startsWith('.'));
+    const libs = children.filter(e => fs.existsSync(path.join(candidate, e.name, 'library.json')));
+    if (libs.length === 1) return path.join(candidate, libs[0].name);
+  } catch { /* best-effort: fall through with the path as given */ }
+  return candidate;
 }
 
 function relocationRoots(savedPath) {
@@ -666,7 +724,9 @@ app.whenReady().then(() => {
       defaultPath: remembered && fs.existsSync(remembered) ? remembered : undefined
     });
     if (result.canceled || !result.filePaths.length) return null;
-    const picked = result.filePaths[0];
+    // Whatever was picked (the library folder itself, a folder inside it,
+    // or a folder containing it) resolves to the one library root.
+    const picked = resolveLibraryRoot(result.filePaths[0]);
     writeSettings({ lastLibrary: picked });
     recordLibraryFingerprint(picked);
     return picked;
@@ -718,17 +778,23 @@ app.whenReady().then(() => {
     const saved = settings.lastLibrary;
     if (!saved) return null;
     if (fs.existsSync(saved)) {
+      // A remembered path can point inside the library (an earlier build
+      // let the scripts subfolder itself be remembered); resolve it to
+      // the root and re-remember the corrected path.
+      const root = resolveLibraryRoot(saved);
+      if (root !== saved) writeSettings({ lastLibrary: root });
       // Self-heal: record the relocation fingerprint for libraries that
       // were connected before it existed, so a future drive-letter change
       // can be recovered from.
-      if (!settings.lastLibraryRel || !settings.lastLibraryId) recordLibraryFingerprint(saved);
-      return saved;
+      if (root !== saved || !settings.lastLibraryRel || !settings.lastLibraryId) recordLibraryFingerprint(root);
+      return root;
     }
     // The remembered path is gone. If the library lives on a Google Drive
     // mount whose drive letter changed, find it again and re-remember it
     // at its new home.
     let found = findRelocatedLibrary(saved, settings);
     if (!found && !settings.lastLibraryRel) found = findLibraryByDriveLayout(saved);
+    if (found) found = resolveLibraryRoot(found);
     if (found) {
       writeSettings({ lastLibrary: found });
       recordLibraryFingerprint(found);
