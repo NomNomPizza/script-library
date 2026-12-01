@@ -365,6 +365,92 @@ function writeSettings(patch) {
   return next;
 }
 
+/* ---------- Library relocation (v1.9.0) ----------
+   Google Drive for Windows mounts at a drive letter, and the letter can
+   change between sessions (I: one day, E: the next). The remembered
+   library path then points at nothing, and the app opens as if no library
+   was ever connected: nothing syncs. To survive that, remember two extra
+   things about the library: its path relative to the drive root, and a
+   marker id stored in a tiny file inside the library folder itself (the
+   marker rides along inside the synced folder). When the remembered path
+   is gone, scan the other drive roots for the same relative path and
+   accept only a folder with a Scripture library's shape (library.json
+   plus a scripts folder) and, when a marker id is known, the matching
+   marker, so a stray lookalike folder can never be adopted by mistake. */
+const LIBRARY_MARKER = '.scripture-library-id';
+
+function recordLibraryFingerprint(libPath) {
+  try {
+    const patch = {};
+    const root = path.parse(libPath).root;
+    if (root) patch.lastLibraryRel = path.relative(root, libPath);
+    const markerFile = path.join(libPath, LIBRARY_MARKER);
+    let id = null;
+    try { id = fs.readFileSync(markerFile, 'utf8').trim() || null; } catch { /* not written yet */ }
+    if (!id) {
+      id = crypto.randomUUID();
+      try { fs.writeFileSync(markerFile, id + '\n'); } catch { /* read-only folder: the relative path alone still helps */ }
+    }
+    patch.lastLibraryId = id;
+    writeSettings(patch);
+  } catch { /* fingerprinting is best-effort, never fatal */ }
+}
+
+function looksLikeLibrary(dir, markerId) {
+  try {
+    if (!fs.statSync(dir).isDirectory()) return false;
+    if (!fs.existsSync(path.join(dir, 'library.json'))) return false;
+    if (!fs.statSync(path.join(dir, 'scripts')).isDirectory()) return false;
+    if (markerId) {
+      const found = fs.readFileSync(path.join(dir, LIBRARY_MARKER), 'utf8').trim();
+      if (found !== markerId) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+function relocationRoots(savedPath) {
+  // Test hook: lets the automated tests aim the scan at fake drive roots
+  // on any platform. Never set in normal runs.
+  if (process.env.SCRIPTURE_RELOCATE_ROOTS) {
+    return process.env.SCRIPTURE_RELOCATE_ROOTS.split(',').map(s => s.trim()).filter(Boolean);
+  }
+  if (process.platform !== 'win32') return [];
+  const current = path.parse(savedPath).root.toUpperCase();
+  const roots = [];
+  for (let c = 65; c <= 90; c++) {
+    const root = String.fromCharCode(c) + ':\\';
+    if (root !== current) roots.push(root);
+  }
+  return roots;
+}
+
+function findRelocatedLibrary(savedPath, settings) {
+  const rel = settings.lastLibraryRel;
+  if (!rel) return null;
+  for (const root of relocationRoots(savedPath)) {
+    const candidate = path.join(root, rel);
+    if (looksLikeLibrary(candidate, settings.lastLibraryId || null)) return candidate;
+  }
+  return null;
+}
+
+/* Fallback for a library whose path broke before the fingerprint existed
+   (the upgrade itself lands on an already-broken setup): Google Drive's
+   Windows layout is always <letter>:\My Drive\<folder>, so scan the
+   roots for a folder with the remembered folder's name and a Scripture
+   library's shape. Structural match only; the fingerprint is recorded
+   on adoption so later recoveries are marker-strict. */
+function findLibraryByDriveLayout(savedPath) {
+  const base = path.basename(savedPath);
+  if (!base) return null;
+  for (const root of relocationRoots(savedPath)) {
+    const candidate = path.join(root, 'My Drive', base);
+    if (looksLikeLibrary(candidate, null)) return candidate;
+  }
+  return null;
+}
+
 /* ---------- Safe Sync (v1.7.0) ----------
    Three layers that make a synced library folder safe to open on two
    computers at once:
@@ -582,6 +668,7 @@ app.whenReady().then(() => {
     if (result.canceled || !result.filePaths.length) return null;
     const picked = result.filePaths[0];
     writeSettings({ lastLibrary: picked });
+    recordLibraryFingerprint(picked);
     return picked;
   });
 
@@ -627,14 +714,34 @@ app.whenReady().then(() => {
 
   // ---- saved library folder (window.scriptLibraryNative bridge) ----
   ipcMain.handle('library:getSaved', async () => {
-    const saved = readSettings().lastLibrary;
-    if (saved && fs.existsSync(saved)) return saved;
+    const settings = readSettings();
+    const saved = settings.lastLibrary;
+    if (!saved) return null;
+    if (fs.existsSync(saved)) {
+      // Self-heal: record the relocation fingerprint for libraries that
+      // were connected before it existed, so a future drive-letter change
+      // can be recovered from.
+      if (!settings.lastLibraryRel || !settings.lastLibraryId) recordLibraryFingerprint(saved);
+      return saved;
+    }
+    // The remembered path is gone. If the library lives on a Google Drive
+    // mount whose drive letter changed, find it again and re-remember it
+    // at its new home.
+    let found = findRelocatedLibrary(saved, settings);
+    if (!found && !settings.lastLibraryRel) found = findLibraryByDriveLayout(saved);
+    if (found) {
+      writeSettings({ lastLibrary: found });
+      recordLibraryFingerprint(found);
+      return found;
+    }
     return null;
   });
 
   ipcMain.handle('library:clear', async () => {
     const settings = readSettings();
     delete settings.lastLibrary;
+    delete settings.lastLibraryRel;
+    delete settings.lastLibraryId;
     try {
       fs.mkdirSync(path.dirname(settingsPath()), { recursive: true });
       fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2));
