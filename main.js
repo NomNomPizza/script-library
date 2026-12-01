@@ -1,7 +1,7 @@
 // Script Library - standalone app shell (Electron main process)
 // The renderer is the same single-file web app; this process gives it
 // native folder access so the library can live in a Google Drive folder.
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItem } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -519,6 +519,44 @@ function createWindow() {
   // the "close button does nothing, must force-quit" bug).
   win.webContents.on('will-prevent-unload', (event) => {
     event.preventDefault();
+  });
+
+  // Right-click menu. Electron shows no menu at all unless the app builds
+  // one, which is why the spellcheck underlines were a dead end: there was
+  // no way to see or apply a correction. When the click lands on a
+  // misspelled word, offer the dictionary suggestions (clicking one swaps
+  // it in) plus Add to Dictionary; otherwise offer the standard edit
+  // actions for the field or selection.
+  win.webContents.on('context-menu', (_e, params) => {
+    const menu = new Menu();
+    if (params.misspelledWord) {
+      const suggestions = params.dictionarySuggestions || [];
+      for (const suggestion of suggestions) {
+        menu.append(new MenuItem({
+          label: suggestion,
+          click: () => win.webContents.replaceMisspelling(suggestion)
+        }));
+      }
+      if (!suggestions.length) {
+        menu.append(new MenuItem({ label: 'No suggestions', enabled: false }));
+      }
+      menu.append(new MenuItem({ type: 'separator' }));
+      menu.append(new MenuItem({
+        label: 'Add to Dictionary',
+        click: () => win.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord)
+      }));
+      menu.append(new MenuItem({ type: 'separator' }));
+    }
+    if (params.isEditable) {
+      menu.append(new MenuItem({ role: 'cut', enabled: params.editFlags.canCut }));
+      menu.append(new MenuItem({ role: 'copy', enabled: params.editFlags.canCopy }));
+      menu.append(new MenuItem({ role: 'paste', enabled: params.editFlags.canPaste }));
+      menu.append(new MenuItem({ type: 'separator' }));
+      menu.append(new MenuItem({ role: 'selectAll' }));
+    } else if (params.selectionText && params.selectionText.trim()) {
+      menu.append(new MenuItem({ role: 'copy' }));
+    }
+    if (menu.items.length) menu.popup({ window: win });
   });
 
   // The app is a single local file: no navigation away, no pop-up windows.

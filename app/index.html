@@ -617,7 +617,7 @@
         folders: [],
         scripts: [],
         templates: [],
-        settings: { wpm: 150, theme: "light", accent: "#b83a5e", editorFontSize: 18.5, promptSpeed: 55, promptSize: 40, promptMirror: false },
+        settings: { wpm: 150, theme: "light", accent: "#b83a5e", editorFontSize: 18.5, promptSpeed: 55, promptSize: 40, promptMirror: false, spellcheck: true, autocorrect: true },
         view: { type: "all", folderId: null },
         selectedId: null,
         search: "",
@@ -698,6 +698,11 @@
         var sz = document.querySelector("#prompt-size"); if (sz) sz.value = promptState.size;
         var pt = document.querySelector("#prompt-text"); if (pt) pt.classList.toggle("mirrored", promptState.mirrored);
         applyPromptSize();
+        var scOn = state.settings.spellcheck !== false;
+        ["#ed-title", "#ed-body"].forEach(function (sel) {
+          var el = document.querySelector(sel);
+          if (el) el.setAttribute("spellcheck", scOn ? "true" : "false");
+        });
       }
       var layoutState = { sidebarW: 248, listW: 348, sidebarCollapsed: false, listCollapsed: false };
       var dragFolderId = null;
@@ -1244,6 +1249,94 @@
           renderEditorMeta(s);
         }, 450);
       }
+      /* ============ Autocorrect (common typos, fixed as you type) ============
+         Deliberately conservative: a short list of unambiguous typos, fixed
+         only when you finish a word with a space or punctuation. Capitalized
+         names, ALL-CAPS words, mixed-case words, words glued inside a larger
+         token (filenames, links) are never touched. */
+      var AUTOCORRECT = {
+        "teh": "the", "hte": "the", "adn": "and", "taht": "that", "tihs": "this", "thsi": "this",
+        "wiht": "with", "wtih": "with", "abotu": "about", "becuase": "because", "becasue": "because",
+        "jsut": "just", "recieve": "receive", "recieved": "received", "seperate": "separate",
+        "occured": "occurred", "accomodate": "accommodate", "definately": "definitely",
+        "goverment": "government", "enviroment": "environment", "independant": "independent",
+        "neccessary": "necessary", "occassion": "occasion", "adress": "address", "wierd": "weird",
+        "freind": "friend", "freinds": "friends", "beleive": "believe", "acheive": "achieve",
+        "calender": "calendar", "cemetary": "cemetery", "collegue": "colleague", "comming": "coming",
+        "commited": "committed", "concious": "conscious", "experiance": "experience",
+        "finaly": "finally", "generaly": "generally", "happend": "happened", "imediately": "immediately",
+        "knowlege": "knowledge", "libary": "library", "maintainance": "maintenance",
+        "millenium": "millennium", "noticable": "noticeable", "posession": "possession",
+        "preferance": "preference", "realy": "really", "refering": "referring", "remeber": "remember",
+        "requirment": "requirement", "similiar": "similar", "speach": "speech",
+        "successfuly": "successfully", "suprise": "surprise", "tommorrow": "tomorrow",
+        "truely": "truly", "vaccum": "vacuum", "writen": "written", "writting": "writing",
+        "yeild": "yield", "arguement": "argument", "basicly": "basically", "begining": "beginning",
+        "carachter": "character", "definate": "definite", "dissapear": "disappear",
+        "embarass": "embarrass", "foriegn": "foreign", "grammer": "grammar", "harrass": "harass",
+        "liason": "liaison", "miniscule": "minuscule", "mispell": "misspell", "paralel": "parallel",
+        "pasttime": "pastime", "privelege": "privilege", "propoganda": "propaganda",
+        "questionaire": "questionnaire", "referance": "reference", "relevent": "relevant",
+        "repitition": "repetition", "rythm": "rhythm", "seige": "siege", "supercede": "supersede",
+        "tatoo": "tattoo", "tendancy": "tendency", "treshold": "threshold", "unforseen": "unforeseen",
+        "untill": "until", "usally": "usually", "vegitable": "vegetable", "peice": "piece",
+        "cheif": "chief",
+        "dont": "don't", "cant": "can't", "didnt": "didn't", "doesnt": "doesn't", "isnt": "isn't",
+        "couldnt": "couldn't", "wouldnt": "wouldn't", "shouldnt": "shouldn't", "havent": "haven't",
+        "wasnt": "wasn't", "werent": "weren't", "thats": "that's", "whats": "what's"
+      };
+      function autoFixFor(word) {
+        if (!word || word.length < 3) return null;
+        if (word === word.toUpperCase()) return null;
+        var fix = AUTOCORRECT[word.toLowerCase()];
+        if (!fix) return null;
+        if (word === word.toLowerCase()) return fix;
+        var rest = word.slice(1);
+        if (word.charAt(0) === word.charAt(0).toUpperCase() && rest === rest.toLowerCase()) {
+          return fix.charAt(0).toUpperCase() + fix.slice(1);
+        }
+        return null;
+      }
+      function maybeAutocorrect(e) {
+        if (state.settings.autocorrect === false) return;
+        if (!e || e.inputType !== "insertText" || !e.data || e.data.length !== 1) return;
+        var ch = e.data;
+        if (" .,!?;:".indexOf(ch) === -1) return;
+        var sel = window.getSelection();
+        if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== 3) return;
+        var node = sel.anchorNode, off = sel.anchorOffset;
+        // Chromium stores many typed spaces as non-breaking spaces inside a
+        // contenteditable, so a space the user typed may sit in the text as
+        // \u00A0. Treat the two as the same character when checking.
+        var nodeCh = off > 0 ? node.data.charAt(off - 1) : "";
+        if (off < 2 || (nodeCh !== ch && !(ch === " " && nodeCh === "\u00A0"))) return;
+        var end = off - 1, start = end;
+        while (start > 0 && /[A-Za-z']/.test(node.data.charAt(start - 1))) start--;
+        if (start === end) return;
+        if (start > 0 && /[A-Za-z0-9_.\/-]/.test(node.data.charAt(start - 1))) return;
+        if (node.parentElement && node.parentElement.closest && node.parentElement.closest("a")) return;
+        var fix = autoFixFor(node.data.slice(start, end));
+        if (!fix) return;
+        // Replace the word by editing the text node in place. (Swapping it
+        // via execCommand from inside an input handler is unreliable:
+        // Chromium refuses it as recursive when the keystroke itself came
+        // from an editing command, and the selection juggling corrupts the
+        // surrounding spaces.) The caret stays exactly where it was,
+        // shifted by the length difference.
+        var anchorNode = sel.anchorNode, anchorOff = sel.anchorOffset;
+        node.data = node.data.slice(0, start) + fix + node.data.slice(end);
+        if (anchorNode === node && anchorOff > start) {
+          var r = document.createRange();
+          r.setStart(node, anchorOff + (fix.length - (end - start)));
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        }
+        // The app's own input listener (registered first) already synced
+        // the uncorrected text into the script; fire one more input event
+        // so it re-reads the corrected text and saves that.
+        if (e.currentTarget) e.currentTarget.dispatchEvent(new Event("input", { bubbles: true }));
+      }
       function wireEditor() {
         var titleEl = $("#ed-title"), bodyEl = $("#ed-body");
         titleEl.addEventListener("input", function () {
@@ -1265,6 +1358,8 @@
           document.execCommand("insertText", false, t.replace(/\s+/g, " "));
         });
         bodyEl.addEventListener("input", syncBodyFromEditor);
+        titleEl.addEventListener("input", maybeAutocorrect);
+        bodyEl.addEventListener("input", maybeAutocorrect);
         bodyEl.addEventListener("paste", function (e) {
           var cd = e.clipboardData || window.clipboardData;
           if (!cd) return;
@@ -2075,6 +2170,10 @@
           '<label class="flabel">Accent color</label><div class="accent-swatches">' + accentHtml + '</div>' +
           '<label class="flabel" for="set-fontsize">Editor text size — <span id="set-fontsize-val">' + (s.editorFontSize||18.5) + 'px</span></label><input type="range" id="set-fontsize" min="15" max="24" step="0.5" value="' + (s.editorFontSize||18.5) + '" />' +
           '<label class="flabel" for="set-wpm">Speaking pace (for read times)</label><select id="set-wpm">' + [120,130,140,150,160,170,180].map(function(w){ return '<option value="' + w + '"' + (Number(s.wpm)===w ? ' selected' : '') + '>' + w + ' words per minute</option>'; }).join("") + '</select>' +
+          '<label class="flabel">Writing</label>' +
+          '<label class="flabel" style="font-weight:400">Spellcheck (red underlines under misspellings)</label><div class="seg-row"><button class="seg-btn' + (s.spellcheck===false ? '' : ' sel') + '" data-spell="1">On</button><button class="seg-btn' + (s.spellcheck===false ? ' sel' : '') + '" data-spell="0">Off</button></div>' +
+          '<label class="flabel" style="font-weight:400">Autocorrect common typos as you type</label><div class="seg-row"><button class="seg-btn' + (s.autocorrect===false ? '' : ' sel') + '" data-autocorr="1">On</button><button class="seg-btn' + (s.autocorrect===false ? ' sel' : '') + '" data-autocorr="0">Off</button></div>' +
+          '<p style="margin:4px 0 0">Autocorrect only fixes a short list of obvious typos (like teh to the) the moment you finish a word. Names and unusual words are never touched. Either way, you can also right-click any red underline to pick a correction or add the word to your dictionary.</p>' +
           '<label class="flabel">Library folder</label><p style="margin:0">' + (dirHandle ? 'Library folder: <strong>' + esc(dirName) + '</strong><br>Saved automatically. This folder will reopen every time you launch the app — no need to reconnect.' : 'No folder chosen yet. Pick any folder on this computer; the app will always open it after that.') + '</p>' +
           '<div class="btn-row"><button class="btn" id="set-change-folder">' + (dirHandle ? 'Use a different folder' : 'Choose library folder') + '</button>' + (dirHandle ? '<button class="btn" id="set-disconnect">Disconnect</button>' : '') + '<button class="btn" id="set-help">How syncing works</button></div>' +
           '<label class="flabel">Teleprompter defaults</label>' +
@@ -2096,6 +2195,8 @@
         panel.querySelector("#set-pspeed").addEventListener("input", function(e){ state.settings.promptSpeed = Number(e.target.value); document.querySelector("#set-pspeed-val").textContent = e.target.value; saveLocalSettings(); applySettings(); });
         panel.querySelector("#set-psize").addEventListener("input", function(e){ state.settings.promptSize = Number(e.target.value); document.querySelector("#set-psize-val").textContent = e.target.value + "px"; saveLocalSettings(); applySettings(); });
         panel.querySelectorAll("[data-mirror]").forEach(function(b){ b.addEventListener("click", function(){ state.settings.promptMirror = b.getAttribute("data-mirror")==="1"; saveLocalSettings(); applySettings(); openSettings(); }); });
+        panel.querySelectorAll("[data-spell]").forEach(function(b){ b.addEventListener("click", function(){ state.settings.spellcheck = b.getAttribute("data-spell")==="1"; saveLocalSettings(); applySettings(); openSettings(); }); });
+        panel.querySelectorAll("[data-autocorr]").forEach(function(b){ b.addEventListener("click", function(){ state.settings.autocorrect = b.getAttribute("data-autocorr")==="1"; saveLocalSettings(); applySettings(); openSettings(); }); });
         var cf = panel.querySelector("#set-change-folder"); if (cf) cf.addEventListener("click", function(){ closeSettings(); connectFolder(); });
         var dc = panel.querySelector("#set-disconnect"); if (dc) dc.addEventListener("click", function(){ closeSettings(); disconnectFolder(); });
         panel.querySelector("#set-toggle-sidebar").addEventListener("click", toggleSidebar);
