@@ -19,10 +19,9 @@
       ]
     },
     "nsis": {
-      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "oneClick": false
+      "oneClick": true
     },
     "productName": "Scripture",
     "publish": [
@@ -56,5 +55,5 @@
     "release": "electron-builder -mw --publish always",
     "start": "electron ."
   },
-  "version": "1.11.0"
+  "version": "1.12.0"
 }

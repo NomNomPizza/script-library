@@ -192,11 +192,23 @@ function setupElectronUpdater() {
   } catch { return; }
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  const launchedAt = Date.now();
   autoUpdater.on('checking-for-update', () => pushUpdateState({ status: 'checking', percent: null }));
   autoUpdater.on('update-available', (info) => pushUpdateState({ status: 'available', version: info && info.version || null }));
   autoUpdater.on('update-not-available', () => pushUpdateState({ status: 'none', percent: null }));
   autoUpdater.on('download-progress', (p) => pushUpdateState({ status: 'downloading', percent: Math.round(p.percent || 0) }));
-  autoUpdater.on('update-downloaded', (info) => pushUpdateState({ status: 'downloaded', version: info && info.version || null, percent: 100 }));
+  autoUpdater.on('update-downloaded', (info) => {
+    pushUpdateState({ status: 'downloaded', version: info && info.version || null, percent: 100 });
+    // Kyle's rule: an update found by the startup check, before he has
+    // settled into work, installs itself. No banner click, no installer
+    // wizard (the installer is one-click and this runs it silently).
+    // An update that arrives later in the session still waits for the
+    // banner button or for the app to close.
+    if (Date.now() - launchedAt < 90000) {
+      updateLog('update downloaded at startup; auto-installing silently');
+      setTimeout(() => { try { autoUpdater.quitAndInstall(true, true); } catch (err) { updateLog('auto quitAndInstall threw: ' + (err && err.message || err)); } }, 5000);
+    }
+  });
   autoUpdater.on('error', (err) => {
     updateLog('updater error: ' + (err && err.message || err));
     pushUpdateState({ status: 'error', message: String(err && err.message || err || 'Update error') });
@@ -213,7 +225,7 @@ function setupElectronUpdater() {
   ipcMain.handle('updates:install', () => {
     updateLog('install requested (electron-updater)');
     try {
-      autoUpdater.quitAndInstall(false, true);
+      autoUpdater.quitAndInstall(true, true);
     } catch (err) {
       updateLog('quitAndInstall threw: ' + (err && err.message || err));
       pushUpdateState({ status: 'error', message: String(err && err.message || err) });
@@ -241,6 +253,7 @@ async function macCheck() {
     }
     if (stagedMacUpdate && stagedMacUpdate.version === feed.version && fs.existsSync(stagedMacUpdate.zipPath)) {
       pushUpdateState({ status: 'downloaded', version: feed.version, percent: 100 });
+      maybeAutoInstallMacAtStartup();
       return updateState;
     }
     pushUpdateState({ status: 'available', version: feed.version });
@@ -261,6 +274,7 @@ async function macCheck() {
     stagedMacUpdate = { version: feed.version, zipPath };
     updateLog('mac update downloaded and verified: ' + feed.version);
     pushUpdateState({ status: 'downloaded', version: feed.version, percent: 100 });
+    maybeAutoInstallMacAtStartup();
   } catch (err) {
     updateLog('mac check failed: ' + (err && err.message || err));
     pushUpdateState({ status: 'error', message: String(err && err.message || err || 'Check failed') });
@@ -268,6 +282,16 @@ async function macCheck() {
     macCheckInFlight = false;
   }
   return updateState;
+}
+
+/* Kyle's rule, same as Windows: an update that is ready within moments
+   of launch (found by the startup check, or already downloaded) installs
+   itself and relaunches. One that arrives later in the session waits for
+   the banner button or for the app to close. */
+function maybeAutoInstallMacAtStartup() {
+  if (!macLaunchedAt || Date.now() - macLaunchedAt >= 90000 || installHelperSpawned) return;
+  updateLog('mac update ready at startup; auto-installing');
+  setTimeout(() => { if (spawnMacInstallHelper(true)) app.quit(); }, 5000);
 }
 
 function macBundlePath() {
@@ -318,7 +342,9 @@ function spawnMacInstallHelper(relaunch) {
   }
 }
 
+let macLaunchedAt = 0;
 function setupMacUpdater() {
+  macLaunchedAt = Date.now();
   ipcMain.handle('updates:check', () => macCheck());
   ipcMain.handle('updates:install', () => {
     updateLog('install requested (mac helper)');
