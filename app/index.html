@@ -782,7 +782,19 @@
         app.classList.toggle("focus-mode", !!layoutState.focusMode);
         // Zoom and layout live in localStorage, which is per computer:
         // a zoom level set on the PC never travels to the Mac.
-        app.style.zoom = layoutState.zoom || 1;
+        // The main process applies zoom natively (webContents), because
+        // CSS zoom on #app mis-sized the 100dvh grid and left a black
+        // band at the bottom of the window. CSS zoom remains only as a
+        // plain-browser fallback, with the height compensated for it.
+        var z = layoutState.zoom || 1;
+        var nbZoom = nativeBridge();
+        if (nbZoom && nbZoom.setZoom) {
+          app.style.zoom = ""; app.style.height = "";
+          nbZoom.setZoom(z);
+        } else {
+          app.style.zoom = z;
+          app.style.height = z === 1 ? "" : (100 / z) + "dvh";
+        }
         var zl = document.getElementById("zoom-label"); if (zl) zl.textContent = Math.round((layoutState.zoom || 1) * 100) + "%";
         var ft = document.getElementById("focus-toggle"); if (ft) ft.textContent = layoutState.focusMode ? "Show panels" : "Focus";
       }

@@ -966,6 +966,16 @@ app.whenReady().then(() => {
 
   ipcMain.handle('app:getVersion', () => app.getVersion());
 
+  // App zoom is applied by the main process with the native webContents
+  // zoom, which rescales the whole page including viewport units. The
+  // renderer used to set CSS `zoom` on #app instead; that left the
+  // 100dvh-tall layout grid rendered short (or overflowing), with a
+  // black band at the bottom of the window.
+  ipcMain.on('app:setZoom', (e, factor) => {
+    const z = Math.max(0.5, Math.min(2.5, Number(factor) || 1));
+    try { e.sender.setZoomFactor(z); } catch { /* window going away */ }
+  });
+
   // Manual fallback for updates: open the GitHub releases page.
   ipcMain.handle('shell:openReleasePage', () => {
     shell.openExternal('https://github.com/NomNomPizza/script-library/releases/latest');

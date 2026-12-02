@@ -191,6 +191,10 @@ window.scriptLibraryNative = {
   onExternalChange(cb) {
     ipcRenderer.on('sync:external', (_e, evt) => cb(evt));
   },
+  // ---- app zoom (main process owns the native webContents zoom) ----
+  setZoom(factor) {
+    ipcRenderer.send('app:setZoom', factor);
+  },
   // ---- auto-update bridge (main process owns electron-updater) ----
   async getVersion() {
     return ipcRenderer.invoke('app:getVersion');
