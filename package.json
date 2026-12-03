@@ -55,5 +55,5 @@
     "release": "electron-builder -mw --publish always",
     "start": "electron ."
   },
-  "version": "1.13.1"
+  "version": "1.13.2"
 }

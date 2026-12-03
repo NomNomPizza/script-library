@@ -1,7 +1,7 @@
 // Script Library - standalone app shell (Electron main process)
 // The renderer is the same single-file web app; this process gives it
 // native folder access so the library can live in a Google Drive folder.
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItem } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, MenuItem, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -596,6 +596,11 @@ let watchTimer = null;
 async function scanLibrary(root) {
   const scripts = new Map();
   let libraryHash = null;
+  // `readable` separates "the folder is empty" from "the folder cannot
+  // be read at all" (sync mount down, drive letter not back yet). The
+  // old code could not tell them apart, which mattered: see the
+  // sleep/wake guard in rescanLibrary.
+  let readable = true;
   try {
     const dir = path.join(root, 'scripts');
     const names = await fs.promises.readdir(dir);
@@ -606,17 +611,38 @@ async function scanLibrary(root) {
         scripts.set(name.slice(0, -5), hashBuffer(buf));
       } catch { /* file mid-sync; the next scan catches it */ }
     }
-  } catch { /* no scripts folder yet */ }
+  } catch { readable = false; }
   try {
     libraryHash = hashBuffer(await fs.promises.readFile(path.join(root, 'library.json')));
-  } catch { /* no index yet */ }
-  return { scripts, libraryHash };
+  } catch (e) {
+    // A missing index is normal for a brand-new library; an index that
+    // exists but will not read means the mount is not really back.
+    if (e && e.code !== 'ENOENT') readable = false;
+  }
+  return { scripts, libraryHash, readable };
+}
+
+/* Sleep/wake guard state. When the PC sleeps, the Google Drive mount
+   drops, and for a while after wake the library folder reads as missing
+   or empty. A scan landing in that window once reported every script as
+   deleted and the app emptied itself until restarted. So: a scan that
+   cannot read the folder is never trusted and never touches the
+   baseline, and a readable scan that would delete half or more of the
+   library at once has to be confirmed by three consecutive scans,
+   five seconds apart, before any deletion is reported. A real mass
+   deletion is only delayed by seconds; a phantom one never lands. */
+let wipeConfirmations = 0;
+let suspectTimer = null;
+
+function queueSuspectRescan() {
+  if (suspectTimer) return;
+  suspectTimer = setTimeout(() => { suspectTimer = null; rescanLibrary().catch(() => {}); }, 5000);
 }
 
 async function rescanLibrary() {
   if (!watchRoot) return;
   const root = watchRoot;
-  const { scripts, libraryHash } = await scanLibrary(root);
+  const { scripts, libraryHash, readable } = await scanLibrary(root);
   if (root !== watchRoot) return; // watcher moved on mid-scan
   const changed = [], added = [], deleted = [];
   for (const [id, hash] of scripts) {
@@ -635,6 +661,19 @@ async function rescanLibrary() {
   }
   const libraryChanged = watchLibraryHash !== null && libraryHash !== null && watchLibraryHash !== libraryHash
     && selfWrites.get(path.resolve(path.join(root, 'library.json'))) !== libraryHash;
+  const wipeLike = watchBaseline.size > 0 && deleted.length >= 2 && deleted.length * 2 >= watchBaseline.size;
+  if (!readable) {
+    // The mount is not back yet: believe nothing, change nothing, and
+    // look again shortly. The periodic safety rescan is the backstop.
+    queueSuspectRescan();
+    return;
+  }
+  if (wipeLike) {
+    wipeConfirmations++;
+    if (wipeConfirmations < 3) { queueSuspectRescan(); return; }
+    // Three readable scans in a row agree the files are really gone.
+  }
+  wipeConfirmations = 0;
   watchBaseline = scripts;
   if (libraryHash !== null) watchLibraryHash = libraryHash;
   if ((changed.length || added.length || deleted.length || libraryChanged) && mainWindow && !mainWindow.isDestroyed()) {
@@ -647,6 +686,24 @@ function scheduleRescan() {
   watchTimer = setTimeout(() => { rescanLibrary().catch(() => {}); }, 700);
 }
 
+/* Watch self-healing: a dropped sync mount can kill the fs.watch
+   handles, and their errors used to be swallowed, leaving the app
+   deaf to real changes until a restart. A dead handle now re-arms
+   the watcher, and a slow safety rescan runs while watching so the
+   library state converges back to the truth on its own after sleep,
+   a remount, or a missed event. */
+let watchPollTimer = null;
+let watchRestartTimer = null;
+
+function scheduleWatchRestart() {
+  if (!watchRoot || watchRestartTimer) return;
+  const root = watchRoot;
+  watchRestartTimer = setTimeout(() => {
+    watchRestartTimer = null;
+    if (watchRoot === root) startWatch(root).catch(() => {});
+  }, 5000);
+}
+
 async function startWatch(root) {
   stopWatch();
   watchRoot = root;
@@ -656,7 +713,8 @@ async function startWatch(root) {
   const onEvent = () => scheduleRescan();
   try { watchHandles.push(fs.watch(root, onEvent)); } catch { /* folder may not exist yet */ }
   try { watchHandles.push(fs.watch(path.join(root, 'scripts'), onEvent)); } catch { /* ditto */ }
-  for (const h of watchHandles) h.on('error', () => {});
+  for (const h of watchHandles) h.on('error', () => scheduleWatchRestart());
+  watchPollTimer = setInterval(() => { rescanLibrary().catch(() => {}); }, 60000);
 }
 
 function stopWatch() {
@@ -665,7 +723,11 @@ function stopWatch() {
   watchRoot = null;
   watchBaseline = new Map();
   watchLibraryHash = null;
+  wipeConfirmations = 0;
   if (watchTimer) { clearTimeout(watchTimer); watchTimer = null; }
+  if (suspectTimer) { clearTimeout(suspectTimer); suspectTimer = null; }
+  if (watchPollTimer) { clearInterval(watchPollTimer); watchPollTimer = null; }
+  if (watchRestartTimer) { clearTimeout(watchRestartTimer); watchRestartTimer = null; }
 }
 
 function createWindow() {
@@ -983,6 +1045,14 @@ app.whenReady().then(() => {
 
   createWindow();
   setupAutoUpdates();
+
+  // After the system wakes, give the sync mount a few seconds to come
+  // back, then re-check the library. The watcher's sleep/wake guard
+  // covers scans that land mid-remount, and the safety rescan covers
+  // anything this misses.
+  powerMonitor.on('resume', () => {
+    if (watchRoot) setTimeout(() => scheduleRescan(), 5000);
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
